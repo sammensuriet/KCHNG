@@ -438,7 +438,7 @@ The systems are not directly competitive but could potentially inform each other
 ### KCHNG Documentation
 - `./docs/time-standard-token-design.md`
 - `./docs/2026-01-15_role-based-reputation-design.md`
-- `./docs/PRD.md`
+- `.PRD.md`
 
 ---
 

@@ -3,6 +3,7 @@ import ts from "typescript-eslint";
 import svelte from "eslint-plugin-svelte";
 import prettier from "eslint-config-prettier";
 import globals from "globals";
+import sortImports from "eslint-plugin-simple-import-sort";
 
 /** @type {import('eslint').Linter.Config[]} */
 export default [
@@ -11,6 +12,28 @@ export default [
   ...svelte.configs["flat/recommended"],
   prettier,
   ...svelte.configs["flat/prettier"],
+  {
+    plugins: {
+      "simple-import-sort": sortImports,
+    },
+    rules: {
+      "simple-import-sort/imports": [
+        "error",
+        {
+          groups: [
+            ["^\\u0000"],
+            ["^@?\\w"],
+            ["^@kchng/shared"],
+            ["^"],
+            ["^\\./.*\\.ts$", "^\\./.*\\.svelte$"],
+            ["^\\.\\./.*\\.ts$", "^\\.\\./.*\\.svelte$"],
+            ["^\\..*"],
+          ],
+        },
+      ],
+      "simple-import-sort/exports": "error",
+    },
+  },
   {
     languageOptions: {
       globals: {

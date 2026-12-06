@@ -89,20 +89,57 @@
   }
 
   async function createProposal() {
-    if (!$wallet.connected) {
-      alert("Please connect your wallet first");
+    if (!$wallet.connected || !$wallet.address) {
+      txMessage = { type: "error", text: "Please connect your wallet first" };
       return;
     }
 
     if (!proposalTitle.trim() || !proposalDescription.trim()) {
-      alert("Please fill in all required fields");
+      txMessage = { type: "error", text: "Please fill in all required fields" };
       return;
     }
 
+    txPending = true;
+    txMessage = { type: "info", text: "Creating proposal..." };
+
     try {
-      alert(`Proposal creation requires transaction signing.\n\nType: ${proposalTypes[proposalType].label}\nTitle: ${proposalTitle}\n\nThis will initiate a 7-day review period followed by a 3-day voting period.`);
+      const { createKchngClient } = await import("$lib/contracts/kchng");
+      const kchngClient = createKchngClient($wallet.network);
+      kchngClient.setSignTransactionCallback(wallet.signTransaction);
+
+      const txHash = await kchngClient.createProposal(
+        $wallet.address,
+        proposalType,
+        proposalTitle.trim(),
+        proposalDescription.trim(),
+        null, // communityId - null for general proposals
+        proposalType === 0 ? newRateBps : undefined // newRateBps only for rate change proposals
+      );
+
+      txMessage = {
+        type: "success",
+        text: `Proposal created successfully! Transaction: ${txHash.slice(0, 8)}...`
+      };
+
+      // Reset form
+      proposalTitle = "";
+      proposalDescription = "";
+      proposalType = 0;
+      newRateBps = 1000;
+
+      // Refresh proposals
+      await loadProposals();
+
+      // Switch to proposals tab
+      activeTab = "proposals";
+
     } catch (e) {
-      alert("Failed to create proposal: " + (e instanceof Error ? e.message : "Unknown error"));
+      txMessage = {
+        type: "error",
+        text: e instanceof Error ? e.message : "Failed to create proposal"
+      };
+    } finally {
+      txPending = false;
     }
   }
 

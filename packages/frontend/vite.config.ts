@@ -9,6 +9,11 @@ export default defineConfig({
     fs: {
       allow: [".."],
     },
+    host: "0.0.0.0",
+    allowedHosts: [
+      "5173-01knwpdn232w1ssp4kya79fcmh.cloudspaces.litng.ai",
+      ".cloudspaces.litng.ai",
+    ],
   },
   // Polyfill for Node.js globals in browser (needed by wallet SDK)
   define: {

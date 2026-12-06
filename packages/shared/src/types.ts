@@ -135,6 +135,8 @@ export interface CommunityData {
   member_count: number;
   is_active: boolean;
   created_at: Timestamp,
+  governor_stake: bigint;              // Collateral staked by governor
+  governor_collateral_at_risk: bigint; // Accumulated slashing on collateral
 }
 
 // ============================================================================

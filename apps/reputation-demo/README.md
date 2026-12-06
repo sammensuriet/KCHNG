@@ -132,7 +132,7 @@ For a production app, you would:
 
 ## Related Documentation
 
-- [PRD](../../docs/PRD.md) - Product Requirements Document
+- [PRD](../..PRD.md) - Product Requirements Document
 - [Contract](../../packages/contracts/src/lib.rs) - Main contract implementation
 - [Types](../../packages/shared/src/types.ts) - TypeScript type definitions
 

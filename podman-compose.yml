@@ -9,16 +9,15 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-    image: localhost/kchng-frontend:latest
+    image: kchng-frontend:latest
     container_name: kchng-frontend
     ports:
       - "5173:5173"
+    env_file:
+      - ./kchng-frontend.env
     environment:
       - NODE_ENV=production
       - PORT=5173
-      - KCHNG_CONTRACT_ID=CAST22E2ZUBSRVFHQ3E6EOZAW33ZA3JM6NDT7RZSUIWP7RH5HC34SOKB
-      - KCHNG_RPC_URL=https://soroban-testnet.stellar.org
-      - KCHNG_NETWORK=testnet
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5173"]
@@ -34,6 +33,14 @@ services:
       - kchng-logs:/app/logs
     networks:
       - kchng-network
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
 
   # Future: GbamGbam service
   # another-app-frontend:

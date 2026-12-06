@@ -1,26 +1,16 @@
-# Containerfile for KCHNG Frontend
-# Built with Nix, deployed with Podman
-
-FROM localhost/kchng-frontend:latest
-
-# Install runtime dependencies
-RUN apk add --no-cache \
-    nodejs-20 \
-    npm \
-    curl
-
-# Create app directory
+# Stage 1: Builder
+FROM node:20-alpine AS builder
 WORKDIR /app
+COPY package.json pnpm-lock.yaml ./
+RUN corepack enable && pnpm install --frozen-lockfile
+COPY . .
+RUN pnpm --filter @kchng/shared build && pnpm --filter @kchng/frontend build
 
-# Copy built application from Nix build
-COPY --from=builder /nix/store/*-kchng-frontend-0.1.0/dist /app
-
-# Expose port
+# Stage 2: Runtime
+FROM node:20-alpine AS runtime
+WORKDIR /app
+RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+COPY --from=builder --chown=appuser:appgroup /app/packages/frontend/build ./build
+USER appuser
 EXPOSE 5173
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-  CMD curl -f http://localhost:5173 || exit 1
-
-# Run the application
-CMD ["node", "index.js"]
+CMD ["node", "build"]

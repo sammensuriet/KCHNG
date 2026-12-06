@@ -929,8 +929,10 @@ export class KchngClient {
   }
 
   /**
-   * Get a struct field by index from an ScVal struct
-   * Soroban structs are serialized as maps with numeric keys
+   * Get a struct field by index from an ScVal struct.
+   * Soroban structs are serialized as ScMaps. Field keys can be u32 indices
+   * OR symbol strings (field names) depending on the contract version.
+   * We try u32 first, then fall back to position-based lookup.
    */
   private getStructField(val: xdr.ScVal, index: number): xdr.ScVal | null {
     const map = val.map();
@@ -939,13 +941,22 @@ export class KchngClient {
       return null;
     }
 
-    // Find the field with the matching index key
-    // ScMapEntry has .key() and .val() methods in stellar-sdk v14+
+    // First try: numeric u32 keys
     for (const entry of map) {
       const key = entry.key();
-      if (key && key.u32() === index) {
-        return entry.val();
+      try {
+        if (key && key.u32() === index) {
+          return entry.val();
+        }
+      } catch {
+        // Key is not u32 (likely a symbol), skip
       }
+    }
+
+    // Fallback: Soroban #[contracttype] structs use ordered symbol keys,
+    // so the nth entry in the map corresponds to the nth field.
+    if (index < map.length) {
+      return map[index].val();
     }
 
     console.warn(`[KchngClient] Struct field ${index} not found`);
@@ -1011,6 +1022,8 @@ export class KchngClient {
         member_count: this.getStructField(val, 5) ? this.u32FromScVal(this.getStructField(val, 5)!) : 0,
         is_active: this.getStructField(val, 6) ? this.boolFromScVal(this.getStructField(val, 6)!) : false,
         created_at: this.getStructField(val, 7) ? this.u64FromScVal(this.getStructField(val, 7)!) : 0,
+        governor_stake: this.getStructField(val, 8) ? this.u256FromScVal(this.getStructField(val, 8)!) : 0n,
+        governor_collateral_at_risk: this.getStructField(val, 9) ? this.u256FromScVal(this.getStructField(val, 9)!) : 0n,
       };
     } catch (error) {
       console.error("[KchngClient] Failed to parse CommunityData:", error);
@@ -1023,6 +1036,8 @@ export class KchngClient {
         member_count: 0,
         is_active: false,
         created_at: 0,
+        governor_stake: 0n,
+        governor_collateral_at_risk: 0n,
       };
     }
   }

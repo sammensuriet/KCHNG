@@ -25,8 +25,8 @@ help: ## Show this help message
 install: ## Install dependencies
 	pnpm install
 
-build: ## Build all packages
-	pnpm build
+build: ## Build shared and frontend packages
+	pnpm --filter @kchng/shared build && pnpm --filter @kchng/frontend build
 
 contract-build: ## Build Soroban contract (includes optimize)
 	cd packages/contracts && cargo build --release --target wasm32-unknown-unknown

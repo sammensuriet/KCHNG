@@ -7,6 +7,7 @@
 import { writable, derived, get, type Readable } from "svelte/store";
 import { browser } from "$app/environment";
 import { getNetworkConfig } from "@kchng/shared";
+import type { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit";
 
 export type NetworkName = "testnet" | "futurenet" | "standalone";
 // Note: "mainnet" is excluded during early-stage development
@@ -24,7 +25,13 @@ export interface WalletState {
   isTestWallet: boolean;
 }
 
+// TEST WALLET ONLY — never store secretKey persistently
 export interface TestWalletData {
+  publicKey: string;
+}
+
+// Return type for createTestWallet — includes secret for one-time display only
+export interface TestWalletWithSecret {
   publicKey: string;
   secretKey: string;
 }
@@ -44,7 +51,7 @@ const initialState: WalletState = {
 
 const TEST_WALLET_STORAGE_KEY = "kchng_test_wallet";
 
-let walletsKit: any = null;
+let walletsKit: StellarWalletsKit | null = null;
 
 function createWalletStore() {
   const { subscribe, set, update } = writable<WalletState>(initialState);
@@ -153,7 +160,7 @@ function createWalletStore() {
    * Create a test wallet on testnet with 777 XLM funding from friendbot
    * Stores the wallet in localStorage for reuse
    */
-  async function createTestWallet(): Promise<TestWalletData> {
+  async function createTestWallet(): Promise<TestWalletWithSecret> {
     if (typeof window === "undefined") {
       throw new Error("Wallet only available in browser");
     }
@@ -179,8 +186,8 @@ function createWalletStore() {
 
       console.log("[Wallet] Funded test wallet with XLM");
 
-      // Store wallet data for later use
-      const walletData: TestWalletData = { publicKey, secretKey };
+      // Store only publicKey — secretKey is NEVER persisted (security)
+      const walletData: TestWalletData = { publicKey };
       localStorage.setItem(TEST_WALLET_STORAGE_KEY, JSON.stringify(walletData));
 
       // Update state to connect this wallet
@@ -197,7 +204,9 @@ function createWalletStore() {
       // Load balance from contract
       loadBalance(publicKey, "testnet");
 
-      return walletData;
+      // Return both publicKey and secretKey to caller for one-time display
+      // The secretKey is shown in the warning popup and must NOT be stored
+      return { publicKey, secretKey };
     } catch (e: unknown) {
       const errorMsg = e instanceof Error ? e.message : "Failed to create test wallet";
       console.error("[Wallet] Test wallet creation error:", errorMsg);

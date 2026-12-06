@@ -60,6 +60,9 @@ const REVIEW_PERIOD_DAYS: u64 = 7;
 const VOTE_PERIOD_DAYS: u64 = 3;
 const IMPLEMENTATION_NOTICE_DAYS: u64 = 30;
 
+// Trust member cap sentinel (u32::MAX/2 = ~2.1B, effectively uncapped)
+const UNCAPPED_MEMBERS: u32 = u32::MAX / 2;
+
 // ============================================================================
 // STORAGE KEYS
 // ============================================================================
@@ -78,8 +81,10 @@ const KEY_WORK_CLAIMS: u32 = 400;
 const KEY_GRACE_PERIODS: u32 = 500;
 const KEY_PROPOSALS: u32 = 600;
 const KEY_ORACLES: u32 = 700;
+const KEY_ORACLES_ESCROW: u32 = 701; // Map<Address, U256> - oracle stake escrow
 const KEY_VERIFIER_ASSIGNMENTS: u32 = 800;
 const KEY_GOVERNOR_TRUSTS: u32 = 201; // Governor-to-trust mapping (anti-gaming: Part 2)
+const KEY_TRUST_CONFIGS: u32 = 202; // Map<Address, TrustConfig> - trust configuration (max members)
 const KEY_LAST_GRACE_TIMES: u32 = 501; // Last grace period activation times (anti-gaming: Part 5.3)
 const KEY_REPUTATIONS: u32 = 900; // Map<Address, Map<RoleType, ReputationData>>
 
@@ -222,6 +227,13 @@ pub struct TrustData {
     pub created_at: u64,
     pub governor_stake: U256,              // Collateral staked by governor
     pub governor_collateral_at_risk: U256, // Accumulated slashing on collateral
+}
+
+/// Trust configuration (for member cap)
+#[derive(Clone)]
+#[contracttype]
+pub struct TrustConfig {
+    pub max_members: u32, // u32::MAX/2 means uncapped
 }
 
 /// Verifier data for work verification
@@ -1206,6 +1218,27 @@ impl KchngToken {
             panic!("Trust is not active");
         }
 
+        // Check trust member cap (genesis trust is always uncapped)
+        let genesis_trust_id: Address = env.storage().instance().get(&KEY_GENESIS_TRUST_ID).unwrap();
+        if trust_id != genesis_trust_id {
+            // Not genesis trust - check cap
+            let trust_configs: Map<Address, TrustConfig> = env
+                .storage()
+                .persistent()
+                .get(&KEY_TRUST_CONFIGS)
+                .unwrap_or(Map::new(&env));
+
+            if let Some(config) = trust_configs.get(trust_id.clone()) {
+                if config.max_members != UNCAPPED_MEMBERS {
+                    if trust.member_count >= config.max_members {
+                        panic!("Trust has reached maximum member capacity");
+                    }
+                }
+            }
+            // If no config exists, trust is uncapped (default for new trusts)
+        }
+        // Genesis trust is always uncapped - no check needed
+
         // Get and update member's account
         let mut accounts: Map<Address, AccountData> =
             env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
@@ -1345,6 +1378,72 @@ impl KchngToken {
             trust_ids.push_back(trust_id);
         }
         trust_ids
+    }
+
+    /// Set the maximum number of members for a trust (governor can set for non-genesis trusts)
+    /// Parameters:
+    /// - trust_id: The trust to configure
+    /// - max_members: Maximum members (use u32::MAX/2 for uncapped)
+    pub fn set_trust_max_members(env: Env, trust_id: Address, max_members: u32) {
+        // Get trust to verify it exists and get the governor
+        let trusts: Map<Address, TrustData> = env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trust = match trusts.get(trust_id.clone()) {
+            Some(t) => t,
+            None => panic!("Trust not found"),
+        };
+
+        // Verify caller is the governor
+        trust.governor.require_auth();
+
+        // Genesis trust cannot have a cap
+        let genesis_trust_id: Address = env.storage().instance().get(&KEY_GENESIS_TRUST_ID).unwrap();
+        if trust_id == genesis_trust_id {
+            panic!("Genesis trust cannot have a member cap");
+        }
+
+        // Get or create trust config
+        let mut trust_configs: Map<Address, TrustConfig> = env
+            .storage()
+            .persistent()
+            .get(&KEY_TRUST_CONFIGS)
+            .unwrap_or(Map::new(&env));
+
+        let config = TrustConfig {
+            max_members,
+        };
+
+        trust_configs.set(trust_id.clone(), config);
+        env.storage().persistent().set(&KEY_TRUST_CONFIGS, &trust_configs);
+    }
+
+    /// Get trust configuration including member cap and current member count
+    /// Returns (max_members, current_members)
+    /// Note: Genesis trust always returns (UNCAPPED_MEMBERS, actual_count)
+    pub fn get_trust_config(env: Env, trust_id: Address) -> (u32, u32) {
+        // Get trust to verify it exists and get current member count
+        let trusts: Map<Address, TrustData> = env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trust = match trusts.get(trust_id.clone()) {
+            Some(t) => t,
+            None => panic!("Trust not found"),
+        };
+
+        // Check if genesis trust - always uncapped
+        let genesis_trust_id: Address = env.storage().instance().get(&KEY_GENESIS_TRUST_ID).unwrap();
+        if trust_id == genesis_trust_id {
+            return (UNCAPPED_MEMBERS, trust.member_count);
+        }
+
+        // Get trust config if it exists
+        let trust_configs: Map<Address, TrustConfig> = env
+            .storage()
+            .persistent()
+            .get(&KEY_TRUST_CONFIGS)
+            .unwrap_or(Map::new(&env));
+
+        match trust_configs.get(trust_id.clone()) {
+            Some(config) => (config.max_members, trust.member_count),
+            None => (UNCAPPED_MEMBERS, trust.member_count), // Default uncapped
+        }
     }
 
     /// Designate a successor for the governor role (sociocratic succession)
@@ -1520,21 +1619,35 @@ impl KchngToken {
             RoleType::Oracle => {
                 successor_for_event = None;
 
-                // Return full stake (no slashing for voluntary release)
+                // Return full stake from escrow (no slashing for voluntary release)
                 let mut oracles: Map<Address, OracleData> = env
                     .storage()
                     .persistent()
                     .get(&KEY_ORACLES)
                     .unwrap_or(Map::new(&env));
 
-                if let Some(oracle_data) = oracles.get(address.clone()) {
-                    // Return full stake to account
-                    let mut accounts: Map<Address, AccountData> =
-                        env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
-                    if let Some(mut account) = accounts.get(address.clone()) {
-                        account.balance = account.balance.add(&oracle_data.stake);
-                        accounts.set(address.clone(), account);
-                        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
+                if let Some(_oracle_data) = oracles.get(address.clone()) {
+                    // Get escrowed stake
+                    let mut oracles_escrow: Map<Address, U256> = env
+                        .storage()
+                        .persistent()
+                        .get(&KEY_ORACLES_ESCROW)
+                        .unwrap_or(Map::new(&env));
+
+                    if let Some(escrowed_stake) = oracles_escrow.get(address.clone()) {
+                        // Return full escrowed stake to account
+                        let mut accounts: Map<Address, AccountData> =
+                            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                        if let Some(mut account) = accounts.get(address.clone()) {
+                            account.balance = account.balance.add(&escrowed_stake);
+                            account.last_activity = env.ledger().timestamp();
+                            accounts.set(address.clone(), account);
+                            env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
+                        }
+
+                        // Remove escrow entry
+                        oracles_escrow.remove(address.clone());
+                        env.storage().persistent().set(&KEY_ORACLES_ESCROW, &oracles_escrow);
                     }
 
                     oracles.remove(address.clone());
@@ -2476,27 +2589,37 @@ impl KchngToken {
             None => panic!("Oracle not found"),
         };
 
+        // Get escrowed stake amount
+        let mut oracles_escrow: Map<Address, U256> = env
+            .storage()
+            .persistent()
+            .get(&KEY_ORACLES_ESCROW)
+            .unwrap_or(Map::new(&env));
+
+        let escrowed_stake = match oracles_escrow.get(oracle.clone()) {
+            Some(amount) => amount,
+            None => panic!("Oracle escrow not found"),
+        };
+
         // Get oracle reputation
         let reputation = Self::get_reputation(env.clone(), oracle.clone(), RoleType::Oracle);
 
-        // Calculate stake to return based on reputation
+        // Calculate stake to return based on reputation (slashing from escrow)
         let stake_to_return = if reputation < REMOVAL_THRESHOLD {
             // Severe penalty: Slash 50% for auto-removal threshold (< 100)
             let slash_bps: u32 = ORACLE_SLASH_BPS * 2; // 50%
-            let slash_amount = oracle_data
-                .stake
+            let slash_amount = escrowed_stake
                 .mul(&U256::from_u32(&env, slash_bps))
                 .div(&U256::from_u32(&env, 10000));
-            oracle_data.stake.sub(&slash_amount)
+            escrowed_stake.sub(&slash_amount)
         } else if reputation < REP_RESTRICTED {
             // Slash 25% for probation threshold (< 200)
-            let slash_amount = oracle_data
-                .stake
+            let slash_amount = escrowed_stake
                 .mul(&U256::from_u32(&env, ORACLE_SLASH_BPS))
                 .div(&U256::from_u32(&env, 10000));
-            oracle_data.stake.sub(&slash_amount)
+            escrowed_stake.sub(&slash_amount)
         } else {
-            oracle_data.stake.clone()
+            escrowed_stake.clone()
         };
 
         // Return stake to oracle's account
@@ -2517,6 +2640,10 @@ impl KchngToken {
         account_data.last_activity = env.ledger().timestamp();
         accounts.set(oracle.clone(), account_data);
         env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
+
+        // Remove escrow entry (burn the slashed portion by not returning it)
+        oracles_escrow.remove(oracle.clone());
+        env.storage().persistent().set(&KEY_ORACLES_ESCROW, &oracles_escrow);
 
         // Remove oracle from registry
         oracles.remove(oracle.clone());
@@ -3034,22 +3161,37 @@ impl KchngToken {
             panic!("Already registered as oracle");
         }
 
-        // Verify oracle has enough balance to stake
-        let accounts: Map<Address, AccountData> =
+        // Minimum stake for oracles (anti-gaming: Part 5.1 - increased to 5M)
+        let oracle_stake = U256::from_u128(&env, 5_000_000); // 5,000,000 KCHNG (increased from 500K)
+
+        // Verify oracle has enough balance to stake and transfer to escrow
+        let mut accounts: Map<Address, AccountData> =
             env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
 
-        let oracle_account = match accounts.get(oracle.clone()) {
+        let mut oracle_account = match accounts.get(oracle.clone()) {
             Some(data) => data,
             None => panic!("Account not found"),
         };
-
-        // Minimum stake for oracles (anti-gaming: Part 5.1 - increased to 5M)
-        let oracle_stake = U256::from_u128(&env, 5_000_000); // 5,000,000 KCHNG (increased from 500K)
 
         // Simple balance check (without demurrage for oracle registration)
         if oracle_account.balance < oracle_stake {
             panic!("Insufficient balance to register as oracle");
         }
+
+        // Transfer stake to escrow (deduct from balance)
+        oracle_account.balance = oracle_account.balance.sub(&oracle_stake);
+        oracle_account.last_activity = env.ledger().timestamp();
+        accounts.set(oracle.clone(), oracle_account.clone());
+        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
+
+        // Store escrowed stake
+        let mut oracles_escrow: Map<Address, U256> = env
+            .storage()
+            .persistent()
+            .get(&KEY_ORACLES_ESCROW)
+            .unwrap_or(Map::new(&env));
+        oracles_escrow.set(oracle.clone(), oracle_stake.clone());
+        env.storage().persistent().set(&KEY_ORACLES_ESCROW, &oracles_escrow);
 
         let oracle_data = OracleData {
             oracle_address: oracle.clone(),
@@ -4741,3 +4883,5 @@ impl KchngToken {
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_pairwise_roles;
