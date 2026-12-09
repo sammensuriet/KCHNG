@@ -1,5 +1,7 @@
 #![no_std]
 use core::cmp::min;
+mod pmap;
+use pmap::{legacy_pending, migrate_legacy, pmap_exists, PMap};
 use soroban_sdk::{
     Address, Bytes, Env, Map, String, U256, Vec, contract, contractevent, contractimpl,
     contracttype,
@@ -91,6 +93,12 @@ const KEY_TRUST_FUNDS: u32 = 1000; // Map<Address, VerifierFundData>
 const KEY_VERIFIER_ELECTIONS: u32 = 1100; // Map<u64, VerifierElection>
 const KEY_CANDIDATE_ELECTIONS: u32 = 1200; // Map<Address, u64> active election per candidate
 const KEY_COMPENSATION_CLAIMED: u32 = 1300; // Map<(Address, u64), bool> prevent double-claiming
+/// The v6 collections v7 stores per entry (pmap.rs).
+const LEGACY_KEYS: [u32; 15] = [
+    KEY_ACCOUNTS, KEY_TRUSTS, KEY_VERIFIERS, KEY_WORK_CLAIMS, KEY_GRACE_PERIODS, KEY_PROPOSALS, KEY_ORACLES,
+    KEY_VERIFIER_ASSIGNMENTS, KEY_GOVERNOR_TRUSTS, KEY_LAST_GRACE_TIMES, KEY_REPUTATIONS, KEY_TRUST_FUNDS,
+    KEY_VERIFIER_ELECTIONS, KEY_CANDIDATE_ELECTIONS, KEY_COMPENSATION_CLAIMED,
+];
 
 // ============================================================================
 // ENUMS
@@ -696,10 +704,9 @@ impl KchngToken {
             last_grace_year: 0,
         };
 
-        let mut accounts: Map<Address, AccountData> = Map::new(&env);
+        let mut accounts: PMap<Address, AccountData> = PMap::load(&env, KEY_ACCOUNTS);
         accounts.set(creator.clone(), account_data);
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Track total supply
         env.storage()
@@ -729,9 +736,8 @@ impl KchngToken {
             governor_collateral_at_risk: U256::from_u32(&env, 0),
         };
 
-        let mut trusts: Map<Address, TrustData> = Map::new(&env);
+        let mut trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
         trusts.set(contract_address.clone(), genesis_trust);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         // Store genesis trust ID
         env.storage().instance().set(&KEY_GENESIS_TRUST_ID, &contract_address);
@@ -760,7 +766,7 @@ impl KchngToken {
     /// Initialize the token with initial supply to the creator (legacy method)
     pub fn init(env: Env, creator: Address, initial_supply: U256) {
         // Check if already initialized
-        if env.storage().persistent().has(&KEY_ACCOUNTS) {
+        if pmap_exists(&env, KEY_ACCOUNTS) {
             let admin_result: Option<Address> = env.storage().instance().get(&KEY_ADMIN);
             if let Some(admin) = admin_result {
                 if admin != creator {
@@ -789,10 +795,9 @@ impl KchngToken {
             last_grace_year: 0,
         };
 
-        let mut accounts: Map<Address, AccountData> = Map::new(&env);
+        let mut accounts: PMap<Address, AccountData> = PMap::load(&env, KEY_ACCOUNTS);
         accounts.set(creator.clone(), account_data);
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Track total supply
         env.storage()
@@ -822,9 +827,8 @@ impl KchngToken {
             governor_collateral_at_risk: U256::from_u32(&env, 0),
         };
 
-        let mut trusts: Map<Address, TrustData> = Map::new(&env);
+        let mut trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
         trusts.set(contract_address.clone(), genesis_trust);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         env.storage().instance().set(&KEY_GENESIS_TRUST_ID, &contract_address);
 
@@ -842,8 +846,8 @@ impl KchngToken {
 
     /// Get the current balance of an account (after applying demurrage)
     pub fn balance(env: Env, account: Address) -> U256 {
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         if let Some(data) = accounts.get(account.clone()) {
             Self::calculate_balance_with_demurrage(&env, account, &data)
@@ -870,8 +874,8 @@ impl KchngToken {
             panic!("Transfer amount below minimum (10 KCHNG)");
         }
 
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let from_data = match accounts.get(from.clone()) {
             Some(data) => data,
@@ -886,8 +890,8 @@ impl KchngToken {
             panic!("Insufficient balance");
         }
 
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let current_time = env.ledger().timestamp();
 
@@ -913,7 +917,6 @@ impl KchngToken {
         updated_to.last_activity = current_time;
         accounts.set(to.clone(), updated_to);
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Emit transfer event for PWA integration
         Transfer {
@@ -932,8 +935,8 @@ impl KchngToken {
             panic!("Not authorized");
         }
 
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let current_time = env.ledger().timestamp();
         let to_data = accounts.get(to.clone()).unwrap_or(AccountData {
@@ -951,7 +954,6 @@ impl KchngToken {
         updated_to.last_activity = current_time;
         accounts.set(to.clone(), updated_to);
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Update total supply with cap check (anti-gaming: Part 6)
         let mut total_supply: U256 = env.storage().instance().get(&KEY_TOTAL_SUPPLY).unwrap();
@@ -1043,11 +1045,7 @@ impl KchngToken {
 
         // Check if governor has high enough reputation to create second trust
         let governor_rep = Self::get_reputation(env.clone(), governor.clone(), RoleType::Governor);
-        let governor_trusts_map: Map<Address, Address> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GOVERNOR_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let governor_trusts_map: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
 
         if governor_trusts_map.contains_key(governor.clone()) {
             // Governor already has a trust - check if they can create a second
@@ -1070,22 +1068,14 @@ impl KchngToken {
         let trust_id = governor.clone();
 
         // Check if governor already has a trust (anti-gaming: Part 2.1)
-        let governor_trusts: Map<Address, Address> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GOVERNOR_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
 
         if governor_trusts.contains_key(governor.clone()) {
             panic!("Governor can only register one trust");
         }
 
         // Check if trust already exists
-        let trusts: Map<Address, TrustData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
 
         if trusts.contains_key(trust_id.clone()) {
             panic!("Trust already exists for this governor");
@@ -1109,8 +1099,8 @@ impl KchngToken {
         };
 
         // --- Governor stake: deduct 500K from governor's balance ---
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let governor_account = accounts.get(governor.clone()).unwrap_or(AccountData {
             balance: U256::from_u32(&env, 0),
@@ -1146,36 +1136,18 @@ impl KchngToken {
             total_compensed: U256::from_u32(&env, 0),
             total_stakes_covered: U256::from_u32(&env, 0),
         };
-        let mut funds: Map<Address, VerifierFundData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_TRUST_FUNDS)
-            .unwrap_or(Map::new(&env));
+        let mut funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
         funds.set(governor.clone(), trust_fund);
-        env.storage().persistent().set(&KEY_TRUST_FUNDS, &funds);
 
         // Store trust
-        let mut trusts: Map<Address, TrustData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let mut trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
         trusts.set(trust_id.clone(), trust);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         // Record governor-to-trust mapping (anti-gaming: Part 2.1)
-        let mut governor_trusts: Map<Address, Address> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GOVERNOR_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let mut governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
         governor_trusts.set(governor.clone(), trust_id);
-        env.storage()
-            .persistent()
-            .set(&KEY_GOVERNOR_TRUSTS, &governor_trusts);
 
         // Save updated accounts (governor's balance already deducted above)
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Initialize governor reputation (starts at 500 = neutral)
         let _ = Self::get_reputation_data(env.clone(), governor.clone(), RoleType::Governor);
@@ -1195,7 +1167,7 @@ impl KchngToken {
         member.require_auth();
 
         // Get trust data
-        let trusts: Map<Address, TrustData> = env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
 
         let trust = match trusts.get(trust_id.clone()) {
             Some(t) => t,
@@ -1207,8 +1179,8 @@ impl KchngToken {
         }
 
         // Get and update member's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let member_data = accounts.get(member.clone()).unwrap_or(AccountData {
             balance: U256::from_u32(&env, 0),
@@ -1231,16 +1203,14 @@ impl KchngToken {
         accounts.set(member.clone(), updated_member);
 
         // Update trust member count
-        let mut trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let mut trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
 
         let mut updated_trust = trust;
         updated_trust.member_count += 1;
         trusts.set(trust_id.clone(), updated_trust.clone());
 
         // Save changes
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         // Update governor reputation (+2 for member joining)
         Self::update_reputation(
@@ -1266,8 +1236,8 @@ impl KchngToken {
     pub fn leave_trust(env: Env, member: Address) {
         member.require_auth();
 
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let account_data = match accounts.get(member.clone()) {
             Some(data) => data,
@@ -1281,8 +1251,8 @@ impl KchngToken {
         let trust_id = account_data.trust_id.clone().unwrap();
 
         // Update trust member count
-        let mut trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let mut trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
         let mut trust = trusts.get(trust_id.clone()).unwrap();
         trust.member_count -= 1;
         trusts.set(trust_id.clone(), trust.clone());
@@ -1292,8 +1262,6 @@ impl KchngToken {
         updated_member.trust_id = None;
         accounts.set(member.clone(), updated_member);
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         // Update governor reputation (-5 for member leaving)
         Self::update_reputation(
@@ -1328,7 +1296,7 @@ impl KchngToken {
 
     /// Get information about a specific trust
     pub fn get_trust_info(env: Env, trust_id: Address) -> TrustData {
-        let trusts: Map<Address, TrustData> = env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
 
         match trusts.get(trust_id) {
             Some(trust) => trust,
@@ -1338,7 +1306,7 @@ impl KchngToken {
 
     /// Get list of all registered trust IDs
     pub fn get_all_trusts(env: Env) -> Vec<Address> {
-        let trusts: Map<Address, TrustData> = env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
 
         let mut trust_ids = Vec::new(&env);
         for (trust_id, _) in trusts.iter() {
@@ -1354,11 +1322,7 @@ impl KchngToken {
         governor.require_auth();
 
         // Get governor's trust
-        let governor_trusts: Map<Address, Address> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GOVERNOR_TRUSTS)
-            .unwrap_or(Map::new(&env));
+        let governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
 
         let trust_id = match governor_trusts.get(governor.clone()) {
             Some(tid) => tid,
@@ -1366,8 +1330,8 @@ impl KchngToken {
         };
 
         // Verify successor is a member of the trust
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let successor_account = match accounts.get(successor.clone()) {
             Some(a) => a,
@@ -1379,8 +1343,8 @@ impl KchngToken {
         }
 
         // Update trust with successor
-        let mut trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let mut trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
 
         if let Some(mut trust) = trusts.get(trust_id.clone()) {
             if trust.governor != governor {
@@ -1388,7 +1352,6 @@ impl KchngToken {
             }
             trust.successor = Some(successor.clone());
             trusts.set(trust_id, trust);
-            env.storage().persistent().set(&KEY_TRUSTS, &trusts);
         }
     }
 
@@ -1404,19 +1367,15 @@ impl KchngToken {
         match role {
             RoleType::Governor => {
                 // Get governor's trust
-                let governor_trusts: Map<Address, Address> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_GOVERNOR_TRUSTS)
-                    .unwrap_or(Map::new(&env));
+                let governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
 
                 let trust_id = match governor_trusts.get(address.clone()) {
                     Some(tid) => tid,
                     None => panic!("Not a governor"),
                 };
 
-                let mut trusts: Map<Address, TrustData> =
-                    env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                let mut trusts: PMap<Address, TrustData> =
+                    PMap::load(&env, KEY_TRUSTS);
 
                 if let Some(mut trust) = trusts.get(trust_id.clone()) {
                     if trust.governor != address {
@@ -1430,23 +1389,15 @@ impl KchngToken {
                         successor_for_event = Some(successor.clone());
 
                         // Update governor trusts mapping
-                        let mut gov_trusts: Map<Address, Address> = env
-                            .storage()
-                            .persistent()
-                            .get(&KEY_GOVERNOR_TRUSTS)
-                            .unwrap_or(Map::new(&env));
+                        let mut gov_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
                         gov_trusts.remove(address.clone());
                         gov_trusts.set(successor, trust_id.clone());
-                        env.storage()
-                            .persistent()
-                            .set(&KEY_GOVERNOR_TRUSTS, &gov_trusts);
                     } else {
                         // No successor - disable trust
                         trust.is_active = false;
                         successor_for_event = None;
                     }
                     trusts.set(trust_id, trust);
-                    env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                 } else {
                     successor_for_event = None;
                 }
@@ -1463,32 +1414,23 @@ impl KchngToken {
             RoleType::Verifier => {
                 successor_for_event = None;
 
-                let mut verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
                 if let Some(verifier_data) = verifiers.get(address.clone()) {
                     match verifier_data.stake_source {
                         StakeSource::SelfFunded => {
                             // Return full stake to verifier's account
-                            let mut accounts: Map<Address, AccountData> =
-                                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                            let mut accounts: PMap<Address, AccountData> =
+                                PMap::load(&env, KEY_ACCOUNTS);
                             if let Some(mut account) = accounts.get(address.clone()) {
                                 account.balance = account.balance.add(&verifier_data.stake);
                                 accounts.set(address.clone(), account);
-                                env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
                             }
                         }
                         StakeSource::CommunityFund => {
                             // Return stake to trust's verifier fund
                             if let Some(trust_id) = verifier_data.trust_id.clone() {
-                                let mut funds: Map<Address, VerifierFundData> = env
-                                    .storage()
-                                    .persistent()
-                                    .get(&KEY_TRUST_FUNDS)
-                                    .unwrap_or(Map::new(&env));
+                                let mut funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
                                 if let Some(mut fund) = funds.get(trust_id.clone()) {
                                     fund.pool_balance =
                                         fund.pool_balance.add(&verifier_data.stake);
@@ -1496,14 +1438,12 @@ impl KchngToken {
                                         .total_stakes_covered
                                         .sub(&verifier_data.stake);
                                     funds.set(trust_id, fund);
-                                    env.storage().persistent().set(&KEY_TRUST_FUNDS, &funds);
                                 }
                             }
                         }
                     }
 
                     verifiers.remove(address.clone());
-                    env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
                 } else {
                     panic!("Not a verifier");
                 }
@@ -1521,24 +1461,18 @@ impl KchngToken {
                 successor_for_event = None;
 
                 // Return full stake (no slashing for voluntary release)
-                let mut oracles: Map<Address, OracleData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_ORACLES)
-                    .unwrap_or(Map::new(&env));
+                let mut oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
                 if let Some(oracle_data) = oracles.get(address.clone()) {
                     // Return full stake to account
-                    let mut accounts: Map<Address, AccountData> =
-                        env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                    let mut accounts: PMap<Address, AccountData> =
+                        PMap::load(&env, KEY_ACCOUNTS);
                     if let Some(mut account) = accounts.get(address.clone()) {
                         account.balance = account.balance.add(&oracle_data.stake);
                         accounts.set(address.clone(), account);
-                        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
                     }
 
                     oracles.remove(address.clone());
-                    env.storage().persistent().set(&KEY_ORACLES, &oracles);
                 } else {
                     panic!("Not an oracle");
                 }
@@ -1566,8 +1500,8 @@ impl KchngToken {
 
     /// Get the trust ID for an account
     pub fn get_account_trust(env: Env, account: Address) -> Option<Address> {
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         match accounts.get(account) {
             Some(data) => data.trust_id.clone(),
@@ -1577,8 +1511,8 @@ impl KchngToken {
 
     /// Get full account data
     pub fn get_account(env: Env, account: Address) -> AccountData {
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         match accounts.get(account) {
             Some(data) => data,
@@ -1614,8 +1548,8 @@ impl KchngToken {
         let genesis_trust_id: Address = env.storage().instance().get(&KEY_GENESIS_TRUST_ID).unwrap();
 
         // Get member's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let member_data = accounts.get(member.clone()).unwrap_or(AccountData {
             balance: U256::from_u32(&env, 0),
@@ -1638,14 +1572,12 @@ impl KchngToken {
         accounts.set(member.clone(), updated_member);
 
         // Update genesis trust member count
-        let mut trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let mut trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
         let mut genesis_trust = trusts.get(genesis_trust_id.clone()).unwrap();
         genesis_trust.member_count += 1;
         trusts.set(genesis_trust_id.clone(), genesis_trust.clone());
 
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
 
         // Update member reputation (+5 for joining)
         Self::update_reputation(&env, &member, &RoleType::Member, 5, REP_EVENT_MEMBER_JOIN);
@@ -1665,8 +1597,8 @@ impl KchngToken {
 
     /// Get oracle data
     pub fn get_oracle(env: Env, oracle: Address) -> OracleData {
-        let oracles: Map<Address, OracleData> =
-            env.storage().persistent().get(&KEY_ORACLES).unwrap();
+        let oracles: PMap<Address, OracleData> =
+            PMap::load(&env, KEY_ORACLES);
 
         match oracles.get(oracle) {
             Some(data) => data,
@@ -1714,8 +1646,8 @@ impl KchngToken {
         let (annual_rate_bps, period_days) = match &data.trust_id {
             None => (DEFAULT_ANNUAL_RATE_BPS, DEFAULT_PERIOD_DAYS),
             Some(trust_id) => {
-                let trusts: Map<Address, TrustData> =
-                    env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                let trusts: PMap<Address, TrustData> =
+                    PMap::load(&env, KEY_TRUSTS);
                 match trusts.get(trust_id.clone()) {
                     Some(trust) => (trust.annual_rate_bps, trust.demurrage_period_days),
                     None => (DEFAULT_ANNUAL_RATE_BPS, DEFAULT_PERIOD_DAYS),
@@ -1787,11 +1719,7 @@ impl KchngToken {
 
         // Credit local verifier fund if account is in a trust
         if let Some(trust_id) = &account.trust_id {
-            let mut funds: Map<Address, VerifierFundData> = env
-                .storage()
-                .persistent()
-                .get(&KEY_TRUST_FUNDS)
-                .unwrap_or(Map::new(env));
+            let mut funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
             let mut fund = funds.get(trust_id.clone()).unwrap_or(VerifierFundData {
                 trust_id: trust_id.clone(),
                 pool_balance: U256::from_u32(env, 0),
@@ -1800,7 +1728,6 @@ impl KchngToken {
             });
             fund.pool_balance = fund.pool_balance.add(&local_share);
             funds.set(trust_id.clone(), fund);
-            env.storage().persistent().set(&KEY_TRUST_FUNDS, &funds);
         } else {
             // Not in any trust: local share goes to genesis pool too
             let mut genesis_pool: GenesisPoolData = env
@@ -1815,8 +1742,8 @@ impl KchngToken {
 
     /// Get the effective demurrage rate for an account
     pub fn get_account_demurrage_rate(env: Env, account: Address) -> (u32, u64) {
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let account_data = match accounts.get(account) {
             Some(data) => data,
@@ -1845,8 +1772,8 @@ impl KchngToken {
         let _trust = Self::get_trust_info(env.clone(), trust_id.clone());
 
         // Get verifier's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let verifier_account = match accounts.get(verifier.clone()) {
             Some(data) => data,
@@ -1864,11 +1791,7 @@ impl KchngToken {
         }
 
         // Register verifier
-        let mut verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
         if verifiers.contains_key(verifier.clone()) {
             panic!("Already registered as verifier");
@@ -1887,7 +1810,6 @@ impl KchngToken {
         };
 
         verifiers.set(verifier.clone(), verifier_data);
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
 
         // Initialize verifier reputation (starts at 500 = neutral)
         let _ = Self::get_reputation_data(env.clone(), verifier.clone(), RoleType::Verifier);
@@ -1898,16 +1820,11 @@ impl KchngToken {
         updated_verifier.balance = balance_after_demurrage.sub(&stake_amount);
         updated_verifier.last_activity = env.ledger().timestamp();
         accounts.set(verifier, updated_verifier);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
     }
 
     /// Get verifier data
     pub fn get_verifier(env: Env, verifier: Address) -> VerifierData {
-        let verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
         match verifiers.get(verifier) {
             Some(data) => data,
@@ -1920,11 +1837,7 @@ impl KchngToken {
     pub fn unregister_verifier(env: Env, verifier: Address) {
         verifier.require_auth();
 
-        let mut verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
         let verifier_data = match verifiers.get(verifier.clone()) {
             Some(data) => data,
@@ -1932,11 +1845,7 @@ impl KchngToken {
         };
 
         // Check for pending claims
-        let claims: Map<u64, WorkClaim> = env
-            .storage()
-            .persistent()
-            .get(&KEY_WORK_CLAIMS)
-            .unwrap_or(Map::new(&env));
+        let claims: PMap<u64, WorkClaim> = PMap::load(&env, KEY_WORK_CLAIMS);
 
         for (_, claim) in claims.iter() {
             if claim.status == ClaimStatus::Pending {
@@ -1972,8 +1881,8 @@ impl KchngToken {
         };
 
         // Return stake to verifier's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let mut account_data = accounts.get(verifier.clone()).unwrap_or(AccountData {
             balance: U256::from_u32(&env, 0),
@@ -1988,11 +1897,9 @@ impl KchngToken {
         account_data.balance = account_data.balance.add(&stake_to_return);
         account_data.last_activity = env.ledger().timestamp();
         accounts.set(verifier.clone(), account_data);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Remove verifier from registry
         verifiers.remove(verifier.clone());
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
     }
 
     // ============================================================================
@@ -2006,8 +1913,8 @@ impl KchngToken {
         candidate.require_auth();
 
         // Candidate must be in a trust
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
         let account = accounts
             .get(candidate.clone())
             .expect("Account not found");
@@ -2024,27 +1931,15 @@ impl KchngToken {
         }
 
         // Check not already a verifier
-        let verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
         if verifiers.contains_key(candidate.clone()) {
             panic!("Already a verifier");
         }
 
         // Check no active election
-        let active_elections: Map<Address, u64> = env
-            .storage()
-            .persistent()
-            .get(&KEY_CANDIDATE_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let active_elections: PMap<Address, u64> = PMap::load(&env, KEY_CANDIDATE_ELECTIONS);
         if let Some(election_id) = active_elections.get(candidate.clone()) {
-            let elections: Map<u64, VerifierElection> = env
-                .storage()
-                .persistent()
-                .get(&KEY_VERIFIER_ELECTIONS)
-                .unwrap_or(Map::new(&env));
+            let elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
             if let Some(election) = elections.get(election_id) {
                 if election.status == ElectionStatus::Pending
                     && env.ledger().timestamp() < election.vote_end
@@ -2055,11 +1950,7 @@ impl KchngToken {
         }
 
         // Check trust fund has enough to cover stake (100K)
-        let funds: Map<Address, VerifierFundData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_TRUST_FUNDS)
-            .unwrap_or(Map::new(&env));
+        let funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
         let fund = funds.get(trust_id.clone()).expect("Community has no verifier fund");
         let stake_amount = U256::from_u128(&env, VERIFIER_STAKE as u128);
         if fund.pool_balance < stake_amount {
@@ -2090,22 +1981,12 @@ impl KchngToken {
         };
 
         // Store election
-        let mut elections: Map<u64, VerifierElection> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let mut elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
         elections.set(election_id, election);
-        env.storage().persistent().set(&KEY_VERIFIER_ELECTIONS, &elections);
 
         // Track candidate's active election
-        let mut active: Map<Address, u64> = env
-            .storage()
-            .persistent()
-            .get(&KEY_CANDIDATE_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let mut active: PMap<Address, u64> = PMap::load(&env, KEY_CANDIDATE_ELECTIONS);
         active.set(candidate.clone(), election_id);
-        env.storage().persistent().set(&KEY_CANDIDATE_ELECTIONS, &active);
 
         // Increment counter
         election_id_u256 = U256::from_u128(&env, (election_id + 1) as u128);
@@ -2127,11 +2008,7 @@ impl KchngToken {
     pub fn vote_verifier_election(env: Env, voter: Address, election_id: u64, support: bool) {
         voter.require_auth();
 
-        let mut elections: Map<u64, VerifierElection> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ELECTIONS)
-            .unwrap();
+        let mut elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
         let mut election = elections
             .get(election_id)
             .expect("Election not found");
@@ -2147,8 +2024,8 @@ impl KchngToken {
         }
 
         // Voter must be in the same trust
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
         let voter_account = accounts
             .get(voter.clone())
             .expect("Voter account not found");
@@ -2164,7 +2041,6 @@ impl KchngToken {
         }
         election.voters.push_back(voter.clone());
         elections.set(election_id, election.clone());
-        env.storage().persistent().set(&KEY_VERIFIER_ELECTIONS, &elections);
 
         // Emit event
         VerifierElectionVote {
@@ -2177,11 +2053,7 @@ impl KchngToken {
 
     /// Finalize a verifier election and register the verifier if approved
     pub fn finalize_verifier_election(env: Env, election_id: u64) {
-        let mut elections: Map<u64, VerifierElection> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ELECTIONS)
-            .unwrap();
+        let mut elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
         let mut election = elections
             .get(election_id)
             .expect("Election not found");
@@ -2194,8 +2066,8 @@ impl KchngToken {
         }
 
         // Get trust member count for quorum
-        let trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
         let trust = trusts.get(election.trust_id.clone()).unwrap();
 
         let total_votes = election.votes_for + election.votes_against;
@@ -2210,17 +2082,12 @@ impl KchngToken {
 
                 // Deduct stake from trust fund
                 let stake_amount = U256::from_u128(&env, VERIFIER_STAKE as u128);
-                let mut funds: Map<Address, VerifierFundData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_TRUST_FUNDS)
-                    .unwrap_or(Map::new(&env));
+                let mut funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
                 let mut fund = funds.get(election.trust_id.clone()).unwrap();
                 fund.pool_balance = fund.pool_balance.sub(&stake_amount);
                 fund.total_stakes_covered =
                     fund.total_stakes_covered.add(&stake_amount);
                 funds.set(election.trust_id.clone(), fund);
-                env.storage().persistent().set(&KEY_TRUST_FUNDS, &funds);
 
                 // Register verifier with community-funded stake
                 let verifier_data = VerifierData {
@@ -2234,13 +2101,8 @@ impl KchngToken {
                     stake_source: StakeSource::CommunityFund,
                     last_compensation_claim: 0,
                 };
-                let mut verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
                 verifiers.set(election.candidate.clone(), verifier_data);
-                env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
 
                 // Initialize reputation
                 let _ = Self::get_reputation_data(
@@ -2256,16 +2118,10 @@ impl KchngToken {
         let approved = election.status == ElectionStatus::Approved;
         let candidate_addr = election.candidate.clone();
         elections.set(election_id, election);
-        env.storage().persistent().set(&KEY_VERIFIER_ELECTIONS, &elections);
 
         // Clear active election for candidate
-        let mut active: Map<Address, u64> = env
-            .storage()
-            .persistent()
-            .get(&KEY_CANDIDATE_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let mut active: PMap<Address, u64> = PMap::load(&env, KEY_CANDIDATE_ELECTIONS);
         active.remove(candidate_addr.clone());
-        env.storage().persistent().set(&KEY_CANDIDATE_ELECTIONS, &active);
 
         // Emit event
         VerifierElectionFinalized {
@@ -2278,21 +2134,13 @@ impl KchngToken {
 
     /// Get election details
     pub fn get_election(env: Env, election_id: u64) -> VerifierElection {
-        let elections: Map<u64, VerifierElection> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
         elections.get(election_id).expect("Election not found")
     }
 
     /// Get all active elections for a trust
     pub fn get_trust_elections(env: Env, trust_id: Address) -> Vec<u64> {
-        let elections: Map<u64, VerifierElection> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ELECTIONS)
-            .unwrap_or(Map::new(&env));
+        let elections: PMap<u64, VerifierElection> = PMap::load(&env, KEY_VERIFIER_ELECTIONS);
 
         let mut result = Vec::new(&env);
         for (id, election) in elections.iter() {
@@ -2305,11 +2153,7 @@ impl KchngToken {
 
     /// Get verifier fund data for a trust
     pub fn get_verifier_fund(env: Env, trust_id: Address) -> VerifierFundData {
-        let funds: Map<Address, VerifierFundData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_TRUST_FUNDS)
-            .unwrap_or(Map::new(&env));
+        let funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
         funds.get(trust_id).expect("No verifier fund for this trust")
     }
 
@@ -2323,8 +2167,8 @@ impl KchngToken {
         verifier.require_auth();
 
         // Get the claim
-        let claims: Map<u64, WorkClaim> =
-            env.storage().persistent().get(&KEY_WORK_CLAIMS).unwrap();
+        let claims: PMap<u64, WorkClaim> =
+            PMap::load(&env, KEY_WORK_CLAIMS);
         let claim = claims.get(claim_id).expect("Claim not found");
 
         // Must be Approved or Rejected (verifier did work either way)
@@ -2345,11 +2189,7 @@ impl KchngToken {
         }
 
         // Check not already claimed compensation for this claim
-        let claimed: Map<(Address, u64), bool> = env
-            .storage()
-            .persistent()
-            .get(&KEY_COMPENSATION_CLAIMED)
-            .unwrap_or(Map::new(&env));
+        let claimed: PMap<(Address, u64), bool> = PMap::load(&env, KEY_COMPENSATION_CLAIMED);
         let claim_key = (verifier.clone(), claim_id);
         if claimed.get(claim_key.clone()) == Some(true) {
             panic!("Already claimed compensation for this claim");
@@ -2373,11 +2213,7 @@ impl KchngToken {
         let total_compensation = base_fee.add(&claim_percentage);
 
         // Determine funding source
-        let verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap();
+        let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
         let verifier_data = verifiers.get(verifier.clone()).expect("Verifier not found");
         let trust_id = verifier_data.trust_id.clone().expect("Verifier has no trust");
 
@@ -2397,11 +2233,7 @@ impl KchngToken {
             paid_from = genesis_trust_id;
         } else {
             // Local trust verifier: pay from trust fund
-            let mut funds: Map<Address, VerifierFundData> = env
-                .storage()
-                .persistent()
-                .get(&KEY_TRUST_FUNDS)
-                .unwrap_or(Map::new(&env));
+            let mut funds: PMap<Address, VerifierFundData> = PMap::load(&env, KEY_TRUST_FUNDS);
             let mut fund = funds.get(trust_id.clone()).expect("No verifier fund");
             if fund.pool_balance < total_compensation {
                 panic!("Community verifier fund has insufficient funds for compensation");
@@ -2409,40 +2241,28 @@ impl KchngToken {
             fund.pool_balance = fund.pool_balance.sub(&total_compensation);
             fund.total_compensed = fund.total_compensed.add(&total_compensation);
             funds.set(trust_id.clone(), fund);
-            env.storage().persistent().set(&KEY_TRUST_FUNDS, &funds);
             paid_from = trust_id;
         }
 
         // Credit compensation to verifier's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
         let mut account = accounts.get(verifier.clone()).unwrap();
         let current_time = env.ledger().timestamp();
         account.balance = account.balance.add(&total_compensation);
         account.last_activity = current_time;
         accounts.set(verifier.clone(), account);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Mark compensation as claimed (prevent double-claiming)
-        let mut claimed: Map<(Address, u64), bool> = env
-            .storage()
-            .persistent()
-            .get(&KEY_COMPENSATION_CLAIMED)
-            .unwrap_or(Map::new(&env));
+        let mut claimed: PMap<(Address, u64), bool> = PMap::load(&env, KEY_COMPENSATION_CLAIMED);
         claimed.set(claim_key, true);
-        env.storage().persistent().set(&KEY_COMPENSATION_CLAIMED, &claimed);
 
         // Update verifier tracking
-        let mut verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap();
+        let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
         if let Some(mut vdata) = verifiers.get(verifier.clone()) {
             vdata.last_compensation_claim = current_time;
             verifiers.set(verifier.clone(), vdata);
         }
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
 
         // Emit event
         VerifierCompensationClaimed {
@@ -2465,11 +2285,7 @@ impl KchngToken {
     pub fn unregister_oracle(env: Env, oracle: Address) {
         oracle.require_auth();
 
-        let mut oracles: Map<Address, OracleData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_ORACLES)
-            .unwrap_or(Map::new(&env));
+        let mut oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
         let oracle_data = match oracles.get(oracle.clone()) {
             Some(data) => data,
@@ -2500,8 +2316,8 @@ impl KchngToken {
         };
 
         // Return stake to oracle's account
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let mut account_data = accounts.get(oracle.clone()).unwrap_or(AccountData {
             balance: U256::from_u32(&env, 0),
@@ -2516,11 +2332,9 @@ impl KchngToken {
         account_data.balance = account_data.balance.add(&stake_to_return);
         account_data.last_activity = env.ledger().timestamp();
         accounts.set(oracle.clone(), account_data);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Remove oracle from registry
         oracles.remove(oracle.clone());
-        env.storage().persistent().set(&KEY_ORACLES, &oracles);
     }
 
     /// Update a role-based score for a verifier
@@ -2562,11 +2376,7 @@ impl KchngToken {
         }
 
         // Get existing verifier data - map may not exist yet
-        let verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
         if !verifiers.contains_key(verifier.clone()) {
             panic!("Verifier not found");
@@ -2587,13 +2397,8 @@ impl KchngToken {
         verifier_data.aspect_scores.set(role_key, new_score);
 
         // Get mutable map and update
-        let mut verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
         verifiers.set(verifier, verifier_data);
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
     }
 
     /// Submit a work claim for verification
@@ -2615,8 +2420,8 @@ impl KchngToken {
         }
 
         // Get worker's account
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let worker_account = match accounts.get(worker.clone()) {
             Some(data) => data,
@@ -2634,11 +2439,7 @@ impl KchngToken {
         let claim_id = claim_id_u256.to_u128().unwrap() as u64;
 
         // Assign verifiers (2-5 random verifiers from the same trust)
-        let verifiers: Map<Address, VerifierData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIERS)
-            .unwrap_or(Map::new(&env));
+        let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
         let mut trust_verifiers: Vec<Address> = Vec::new(&env);
         for (verifier_addr, verifier_data) in verifiers.iter() {
@@ -2685,24 +2486,12 @@ impl KchngToken {
         };
 
         // Store claim
-        let mut claims: Map<u64, WorkClaim> = env
-            .storage()
-            .persistent()
-            .get(&KEY_WORK_CLAIMS)
-            .unwrap_or(Map::new(&env));
+        let mut claims: PMap<u64, WorkClaim> = PMap::load(&env, KEY_WORK_CLAIMS);
         claims.set(claim_id, claim);
-        env.storage().persistent().set(&KEY_WORK_CLAIMS, &claims);
 
         // Store verifier assignments for lookup
-        let mut assignments: Map<u64, Vec<Address>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ASSIGNMENTS)
-            .unwrap_or(Map::new(&env));
+        let mut assignments: PMap<u64, Vec<Address>> = PMap::load(&env, KEY_VERIFIER_ASSIGNMENTS);
         assignments.set(claim_id, assigned_verifiers);
-        env.storage()
-            .persistent()
-            .set(&KEY_VERIFIER_ASSIGNMENTS, &assignments);
 
         // Increment claim ID counter
         claim_id_u256 = U256::from_u128(&env, (claim_id + 1) as u128);
@@ -2731,8 +2520,8 @@ impl KchngToken {
             panic!("Verifier is on probation");
         }
 
-        let mut claims: Map<u64, WorkClaim> =
-            env.storage().persistent().get(&KEY_WORK_CLAIMS).unwrap();
+        let mut claims: PMap<u64, WorkClaim> =
+            PMap::load(&env, KEY_WORK_CLAIMS);
         let mut claim = match claims.get(claim_id) {
             Some(c) => c,
             None => panic!("Claim not found"),
@@ -2743,11 +2532,7 @@ impl KchngToken {
         }
 
         // Verify this verifier was assigned to this claim
-        let assignments: Map<u64, Vec<Address>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ASSIGNMENTS)
-            .unwrap_or(Map::new(&env));
+        let assignments: PMap<u64, Vec<Address>> = PMap::load(&env, KEY_VERIFIER_ASSIGNMENTS);
         let assigned_verifiers = match assignments.get(claim_id) {
             Some(v) => v,
             None => panic!("No verifiers assigned"),
@@ -2771,7 +2556,6 @@ impl KchngToken {
             claim.approvers.push_back(verifier.clone());
         }
         claims.set(claim_id, claim.clone());
-        env.storage().persistent().set(&KEY_WORK_CLAIMS, &claims);
 
         // Update verifier reputation using new system (+5 for approval)
         // Will be adjusted later if majority disagrees (TF2T)
@@ -2784,14 +2568,13 @@ impl KchngToken {
         );
 
         // Also update legacy reputation score for backward compatibility
-        let mut verifiers: Map<Address, VerifierData> =
-            env.storage().persistent().get(&KEY_VERIFIERS).unwrap();
+        let mut verifiers: PMap<Address, VerifierData> =
+            PMap::load(&env, KEY_VERIFIERS);
         let mut verifier_data = verifiers.get(verifier.clone()).unwrap();
         verifier_data.verified_claims += 1;
         verifier_data.reputation_score =
             Self::get_reputation(env.clone(), verifier.clone(), RoleType::Verifier);
         verifiers.set(verifier, verifier_data);
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
 
         // Check if we have enough approvals (simple majority)
         // Need more than half of assigned verifiers to approve
@@ -2804,8 +2587,8 @@ impl KchngToken {
             let kchng_to_mint = (base_kchng * claim.multiplier as u64) / 100;
             let amount = U256::from_u128(&env, kchng_to_mint as u128);
 
-            let mut accounts: Map<Address, AccountData> =
-                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+            let mut accounts: PMap<Address, AccountData> =
+                PMap::load(&env, KEY_ACCOUNTS);
 
             let worker_data = accounts.get(claim.worker.clone()).unwrap();
             let mut updated_worker = worker_data;
@@ -2813,7 +2596,6 @@ impl KchngToken {
             updated_worker.last_activity = env.ledger().timestamp();
             updated_worker.contribution_hours += claim.minutes_worked / 60;
             accounts.set(claim.worker.clone(), updated_worker);
-            env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
             // Update total supply
             let mut total_supply: U256 = env.storage().instance().get(&KEY_TOTAL_SUPPLY).unwrap();
@@ -2839,7 +2621,6 @@ impl KchngToken {
             let rejecters_list = claim.rejecters.clone();
 
             claims.set(claim_id, claim);
-            env.storage().persistent().set(&KEY_WORK_CLAIMS, &claims);
 
             // Emit work claim approved event for PWA integration
             ClaimApproved {
@@ -2863,17 +2644,12 @@ impl KchngToken {
                 );
 
                 // Also update legacy verifier data
-                let mut verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
                 if let Some(mut vdata) = verifiers.get(rejecter.clone()) {
                     vdata.rejected_claims += 1;
                     vdata.reputation_score =
                         Self::get_reputation(env.clone(), rejecter.clone(), RoleType::Verifier);
                     verifiers.set(rejecter, vdata);
-                    env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
                 }
             }
         }
@@ -2888,8 +2664,8 @@ impl KchngToken {
             panic!("Verifier is on probation");
         }
 
-        let mut claims: Map<u64, WorkClaim> =
-            env.storage().persistent().get(&KEY_WORK_CLAIMS).unwrap();
+        let mut claims: PMap<u64, WorkClaim> =
+            PMap::load(&env, KEY_WORK_CLAIMS);
         let mut claim = match claims.get(claim_id) {
             Some(c) => c,
             None => panic!("Claim not found"),
@@ -2900,11 +2676,7 @@ impl KchngToken {
         }
 
         // Verify this verifier was assigned to this claim
-        let assignments: Map<u64, Vec<Address>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_VERIFIER_ASSIGNMENTS)
-            .unwrap_or(Map::new(&env));
+        let assignments: PMap<u64, Vec<Address>> = PMap::load(&env, KEY_VERIFIER_ASSIGNMENTS);
         let assigned_verifiers = match assignments.get(claim_id) {
             Some(v) => v,
             None => panic!("No verifiers assigned"),
@@ -2928,7 +2700,6 @@ impl KchngToken {
             claim.rejecters.push_back(verifier.clone());
         }
         claims.set(claim_id, claim.clone());
-        env.storage().persistent().set(&KEY_WORK_CLAIMS, &claims);
 
         // Update verifier reputation using new system (+10 for rejection)
         // Will be adjusted later if majority disagrees (TF2T)
@@ -2941,14 +2712,13 @@ impl KchngToken {
         );
 
         // Also update legacy reputation score for backward compatibility
-        let mut verifiers: Map<Address, VerifierData> =
-            env.storage().persistent().get(&KEY_VERIFIERS).unwrap();
+        let mut verifiers: PMap<Address, VerifierData> =
+            PMap::load(&env, KEY_VERIFIERS);
         let mut verifier_data = verifiers.get(verifier.clone()).unwrap();
         verifier_data.rejected_claims += 1;
         verifier_data.reputation_score =
             Self::get_reputation(env.clone(), verifier.clone(), RoleType::Verifier);
         verifiers.set(verifier, verifier_data);
-        env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
 
         // Check if we have enough rejections to reject the claim
         let total_verifiers = assigned_verifiers.len();
@@ -2971,7 +2741,6 @@ impl KchngToken {
             claim.status = ClaimStatus::Rejected;
             let worker_addr = claim.worker.clone();
             claims.set(claim_id, claim);
-            env.storage().persistent().set(&KEY_WORK_CLAIMS, &claims);
 
             // Emit work claim rejected event for PWA integration
             ClaimRejected {
@@ -2984,7 +2753,7 @@ impl KchngToken {
 
     /// Get work claim details
     pub fn get_work_claim(env: Env, claim_id: u64) -> WorkClaim {
-        let claims: Map<u64, WorkClaim> = env.storage().persistent().get(&KEY_WORK_CLAIMS).unwrap();
+        let claims: PMap<u64, WorkClaim> = PMap::load(&env, KEY_WORK_CLAIMS);
 
         match claims.get(claim_id) {
             Some(claim) => claim,
@@ -2994,11 +2763,7 @@ impl KchngToken {
 
     /// Get pending claims for a verifier
     pub fn get_verifier_pending_claims(env: Env, verifier: Address) -> Vec<u64> {
-        let claims: Map<u64, WorkClaim> = env
-            .storage()
-            .persistent()
-            .get(&KEY_WORK_CLAIMS)
-            .unwrap_or(Map::new(&env));
+        let claims: PMap<u64, WorkClaim> = PMap::load(&env, KEY_WORK_CLAIMS);
 
         let mut pending_claims = Vec::new(&env);
         for (claim_id, claim) in claims.iter() {
@@ -3024,19 +2789,15 @@ impl KchngToken {
     pub fn register_oracle(env: Env, oracle: Address) {
         oracle.require_auth();
 
-        let mut oracles: Map<Address, OracleData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_ORACLES)
-            .unwrap_or(Map::new(&env));
+        let mut oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
         if oracles.contains_key(oracle.clone()) {
             panic!("Already registered as oracle");
         }
 
         // Verify oracle has enough balance to stake
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let oracle_account = match accounts.get(oracle.clone()) {
             Some(data) => data,
@@ -3062,7 +2823,6 @@ impl KchngToken {
         };
 
         oracles.set(oracle.clone(), oracle_data);
-        env.storage().persistent().set(&KEY_ORACLES, &oracles);
 
         // Initialize oracle reputation (starts at 500 = neutral)
         let _ = Self::get_reputation_data(env.clone(), oracle, RoleType::Oracle);
@@ -3089,11 +2849,7 @@ impl KchngToken {
         }
 
         // Verify oracle is registered
-        let mut oracles: Map<Address, OracleData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_ORACLES)
-            .unwrap_or(Map::new(&env));
+        let mut oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
         if !oracles.contains_key(oracle.clone()) {
             panic!("Not a registered oracle");
@@ -3121,13 +2877,11 @@ impl KchngToken {
             oracle_data.grants_this_year += 1;
             oracle_data.grace_periods_granted += 1;
             oracles.set(oracle.clone(), oracle_data);
-            env.storage().persistent().set(&KEY_ORACLES, &oracles);
         } else {
             // High rep oracle - just increment total counter
             if let Some(mut oracle_data) = oracles.get(oracle.clone()) {
                 oracle_data.grace_periods_granted += 1;
                 oracles.set(oracle.clone(), oracle_data);
-                env.storage().persistent().set(&KEY_ORACLES, &oracles);
             }
         }
 
@@ -3136,8 +2890,8 @@ impl KchngToken {
         let max_duration_bps: u64 = if oracle_rep >= REP_HIGH { 15000 } else { 10000 };
 
         // Get account data
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let account_data = match accounts.get(account.clone()) {
             Some(data) => data,
@@ -3146,11 +2900,7 @@ impl KchngToken {
 
         // Check grace period cooldown (anti-gaming: Part 5.3)
         let current_time = env.ledger().timestamp();
-        let last_grace_times: Map<Address, u64> = env
-            .storage()
-            .persistent()
-            .get(&KEY_LAST_GRACE_TIMES)
-            .unwrap_or(Map::new(&env));
+        let last_grace_times: PMap<Address, u64> = PMap::load(&env, KEY_LAST_GRACE_TIMES);
 
         if let Some(last_time) = last_grace_times.get(account.clone()) {
             let days_since_grace = (current_time - last_time) / SECONDS_PER_DAY;
@@ -3203,15 +2953,8 @@ impl KchngToken {
         };
 
         // Store grace period
-        let mut grace_periods: Map<Address, GracePeriod> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GRACE_PERIODS)
-            .unwrap_or(Map::new(&env));
+        let mut grace_periods: PMap<Address, GracePeriod> = PMap::load(&env, KEY_GRACE_PERIODS);
         grace_periods.set(account.clone(), grace_period);
-        env.storage()
-            .persistent()
-            .set(&KEY_GRACE_PERIODS, &grace_periods);
 
         // Update account data
         let mut updated_account = account_data;
@@ -3225,28 +2968,19 @@ impl KchngToken {
         }
 
         accounts.set(account.clone(), updated_account);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Store last grace time for cooldown (anti-gaming: Part 5.3)
-        let mut last_grace_times: Map<Address, u64> = env
-            .storage()
-            .persistent()
-            .get(&KEY_LAST_GRACE_TIMES)
-            .unwrap_or(Map::new(&env));
+        let mut last_grace_times: PMap<Address, u64> = PMap::load(&env, KEY_LAST_GRACE_TIMES);
         last_grace_times.set(account.clone(), current_time);
-        env.storage()
-            .persistent()
-            .set(&KEY_LAST_GRACE_TIMES, &last_grace_times);
 
         // Update oracle stats
-        let mut oracles: Map<Address, OracleData> =
-            env.storage().persistent().get(&KEY_ORACLES).unwrap();
+        let mut oracles: PMap<Address, OracleData> =
+            PMap::load(&env, KEY_ORACLES);
         let mut oracle_data = oracles.get(oracle.clone()).unwrap();
         oracle_data.grace_periods_granted += 1;
         oracle_data.reputation_score =
             Self::get_reputation(env.clone(), oracle.clone(), RoleType::Oracle);
         oracles.set(oracle.clone(), oracle_data);
-        env.storage().persistent().set(&KEY_ORACLES, &oracles);
 
         // Update oracle reputation (+5 for granting grace period appropriately)
         Self::update_reputation(&env, &oracle, &RoleType::Oracle, 5, REP_EVENT_GRACE_GRANTED);
@@ -3263,8 +2997,8 @@ impl KchngToken {
 
     /// Check if an account is currently in a grace period
     pub fn is_in_grace_period(env: Env, account: Address) -> bool {
-        let accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         match accounts.get(account) {
             Some(data) => {
@@ -3277,11 +3011,7 @@ impl KchngToken {
 
     /// Get grace period details for an account
     pub fn get_grace_period(env: Env, account: Address) -> Option<GracePeriod> {
-        let grace_periods: Map<Address, GracePeriod> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GRACE_PERIODS)
-            .unwrap_or(Map::new(&env));
+        let grace_periods: PMap<Address, GracePeriod> = PMap::load(&env, KEY_GRACE_PERIODS);
 
         grace_periods.get(account)
     }
@@ -3289,11 +3019,7 @@ impl KchngToken {
     /// Extend an existing grace period (requires community voting)
     pub fn extend_grace_period(env: Env, account: Address, additional_days: u64) {
         // Check if account has an active grace period
-        let mut grace_periods: Map<Address, GracePeriod> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GRACE_PERIODS)
-            .unwrap_or(Map::new(&env));
+        let mut grace_periods: PMap<Address, GracePeriod> = PMap::load(&env, KEY_GRACE_PERIODS);
 
         let mut grace_period = match grace_periods.get(account.clone()) {
             Some(gp) => gp,
@@ -3320,13 +3046,10 @@ impl KchngToken {
         let new_end_time = grace_period.end_time;
 
         grace_periods.set(account.clone(), grace_period);
-        env.storage()
-            .persistent()
-            .set(&KEY_GRACE_PERIODS, &grace_periods);
 
         // Update account's grace_period_end
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let account_data = match accounts.get(account.clone()) {
             Some(data) => data,
@@ -3336,7 +3059,6 @@ impl KchngToken {
         let mut updated_account = account_data;
         updated_account.grace_period_end = new_end_time;
         accounts.set(account, updated_account);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
     }
 
     /// Report grace period abuse
@@ -3346,22 +3068,14 @@ impl KchngToken {
     pub fn report_grace_abuse(env: Env, reporter: Address, account: Address, reason: String) {
         // Only registered oracles can report abuse
         reporter.require_auth();
-        let oracles: Map<Address, OracleData> = env
-            .storage()
-            .persistent()
-            .get(&KEY_ORACLES)
-            .unwrap_or(Map::new(&env));
+        let oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
         if oracles.get(reporter.clone()).is_none() {
             panic!("Only registered oracles can report grace abuse");
         }
 
         // Verify account has/had a grace period
-        let grace_periods: Map<Address, GracePeriod> = env
-            .storage()
-            .persistent()
-            .get(&KEY_GRACE_PERIODS)
-            .unwrap_or(Map::new(&env));
+        let grace_periods: PMap<Address, GracePeriod> = PMap::load(&env, KEY_GRACE_PERIODS);
 
         let grace_period = match grace_periods.get(account.clone()) {
             Some(gp) => gp,
@@ -3374,21 +3088,17 @@ impl KchngToken {
         // End grace period early if still active
         if current_time < grace_period.end_time {
             // Update account data to end grace period
-            let mut accounts: Map<Address, AccountData> =
-                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+            let mut accounts: PMap<Address, AccountData> =
+                PMap::load(&env, KEY_ACCOUNTS);
 
             if let Some(mut account_data) = accounts.get(account.clone()) {
                 account_data.grace_period_end = current_time; // End now
                 accounts.set(account.clone(), account_data);
-                env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
             }
 
             // Remove grace period from storage
             let mut grace_periods_mut = grace_periods;
             grace_periods_mut.remove(account.clone());
-            env.storage()
-                .persistent()
-                .set(&KEY_GRACE_PERIODS, &grace_periods_mut);
         }
 
         // Penalize the abuser's reputation (-50 for violating grace terms)
@@ -3410,11 +3120,10 @@ impl KchngToken {
         );
 
         // Update oracle's abuse reports count
-        let mut oracles_mut: Map<Address, OracleData> = oracles;
+        let mut oracles_mut: PMap<Address, OracleData> = oracles;
         if let Some(mut oracle_data) = oracles_mut.get(reporter.clone()) {
             oracle_data.abuse_reports += 1;
             oracles_mut.set(reporter.clone(), oracle_data);
-            env.storage().persistent().set(&KEY_ORACLES, &oracles_mut);
         }
 
         // Emit grace revoked event
@@ -3458,8 +3167,8 @@ impl KchngToken {
         from.require_auth();
 
         // Get accounts
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let from_data = match accounts.get(from.clone()) {
             Some(data) => data,
@@ -3501,8 +3210,8 @@ impl KchngToken {
         accounts.set(from.clone(), updated_from);
 
         // Update trust member counts
-        let mut trusts: Map<Address, TrustData> =
-            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let mut trusts: PMap<Address, TrustData> =
+            PMap::load(&env, KEY_TRUSTS);
 
         // Decrement source trust count
         if let Some(mut source_trust_data) = trusts.get(from_trust.clone()) {
@@ -3516,8 +3225,6 @@ impl KchngToken {
             trusts.set(dest_trust, dest_trust_data);
         }
 
-        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
     }
 
     /// Simulate a cross-trust swap without executing it
@@ -3556,8 +3263,8 @@ impl KchngToken {
         proposer.require_auth();
 
         // Require proposal stake (spam prevention)
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         let mut proposer_account = match accounts.get(proposer.clone()) {
             Some(data) => data,
@@ -3572,7 +3279,6 @@ impl KchngToken {
         // Deduct stake from proposer's balance
         proposer_account.balance = proposer_account.balance.sub(&stake_amount);
         accounts.set(proposer.clone(), proposer_account);
-        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
 
         // Validate proposer authority
         match proposal_type.clone() {
@@ -3581,8 +3287,8 @@ impl KchngToken {
                 let trust_addr = trust_id
                     .as_ref()
                     .expect("Trust-specific proposals require a trust_id");
-                let trusts: Map<Address, TrustData> =
-                    env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                let trusts: PMap<Address, TrustData> =
+                    PMap::load(&env, KEY_TRUSTS);
 
                 let trust_data = match trusts.get(trust_addr.clone()) {
                     Some(data) => data,
@@ -3608,11 +3314,7 @@ impl KchngToken {
                     .expect("RemoveVerifier requires target_address");
 
                 // Check if target is a verifier
-                let verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
                 if !verifiers.contains_key(target.clone()) {
                     panic!("Target is not a verifier");
                 }
@@ -3622,8 +3324,8 @@ impl KchngToken {
 
                 // Check if proposer is governor
                 if let Some(ref tid) = trust_id {
-                    let trusts: Map<Address, TrustData> =
-                        env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                    let trusts: PMap<Address, TrustData> =
+                        PMap::load(&env, KEY_TRUSTS);
                     if let Some(trust) = trusts.get(tid.clone()) {
                         if trust.governor == proposer && verifier_rep < 300 {
                             // Governor can propose removal for low rep
@@ -3652,11 +3354,7 @@ impl KchngToken {
             }
             ProposalType::RemoveOracle => {
                 // Any verifier can propose if oracle reputation < 200
-                let verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
                 if !verifiers.contains_key(proposer.clone()) {
                     panic!("Only verifiers can propose oracle removal");
                 }
@@ -3678,8 +3376,8 @@ impl KchngToken {
 
                 if !is_admin {
                     if let Some(ref tid) = trust_id {
-                        let trusts: Map<Address, TrustData> =
-                            env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                        let trusts: PMap<Address, TrustData> =
+                            PMap::load(&env, KEY_TRUSTS);
                         if let Some(trust) = trusts.get(tid.clone())
                             && trust.governor != proposer
                         {
@@ -3706,11 +3404,7 @@ impl KchngToken {
         let implementation_date = vote_end + (IMPLEMENTATION_NOTICE_DAYS * SECONDS_PER_DAY);
 
         // Generate proposal ID
-        let mut proposals: Map<u64, Proposal> = env
-            .storage()
-            .persistent()
-            .get(&KEY_PROPOSALS)
-            .unwrap_or(Map::new(&env));
+        let mut proposals: PMap<u64, Proposal> = PMap::load(&env, KEY_PROPOSALS);
         let proposal_id: u64 = proposals.len().into();
         let proposal_type_code = proposal_type.clone() as u32;
 
@@ -3736,7 +3430,6 @@ impl KchngToken {
         };
 
         proposals.set(proposal_id, proposal);
-        env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
 
         // Emit proposal created event for PWA integration
         ProposalCreated {
@@ -3755,8 +3448,8 @@ impl KchngToken {
     pub fn vote_on_proposal(env: Env, voter: Address, proposal_id: u64, support: bool) {
         voter.require_auth();
 
-        let mut proposals: Map<u64, Proposal> =
-            env.storage().persistent().get(&KEY_PROPOSALS).unwrap();
+        let mut proposals: PMap<u64, Proposal> =
+            PMap::load(&env, KEY_PROPOSALS);
 
         let mut proposal = match proposals.get(proposal_id) {
             Some(p) => p,
@@ -3774,7 +3467,6 @@ impl KchngToken {
         if current_timestamp > proposal.vote_end {
             proposal.status = ProposalStatus::Expired;
             proposals.set(proposal_id, proposal);
-            env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
             panic!("Voting period has ended");
         }
 
@@ -3785,8 +3477,8 @@ impl KchngToken {
 
         // Verify voter is a trust member for trust-specific proposals
         if let Some(proposal_trust) = &proposal.trust_id {
-            let accounts: Map<Address, AccountData> =
-                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+            let accounts: PMap<Address, AccountData> =
+                PMap::load(&env, KEY_ACCOUNTS);
 
             let account = match accounts.get(voter.clone()) {
                 Some(a) => a,
@@ -3809,7 +3501,6 @@ impl KchngToken {
         proposal.voters.push_back(voter.clone());
 
         proposals.set(proposal_id, proposal);
-        env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
 
         // Emit vote cast event for PWA integration
         VoteCast {
@@ -3832,8 +3523,8 @@ impl KchngToken {
     /// Process a proposal and update its status
     /// Transitions from Review to Voting, or Voting to Approved/Rejected
     pub fn process_proposal(env: Env, proposal_id: u64) {
-        let mut proposals: Map<u64, Proposal> =
-            env.storage().persistent().get(&KEY_PROPOSALS).unwrap();
+        let mut proposals: PMap<u64, Proposal> =
+            PMap::load(&env, KEY_PROPOSALS);
 
         let mut proposal = match proposals.get(proposal_id) {
             Some(p) => p,
@@ -3848,7 +3539,6 @@ impl KchngToken {
                 if current_timestamp >= proposal.review_end {
                     proposal.status = ProposalStatus::Voting;
                     proposals.set(proposal_id, proposal);
-                    env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
                 }
             }
             ProposalStatus::Voting => {
@@ -3861,14 +3551,14 @@ impl KchngToken {
                     let member_count = match &proposal.trust_id {
                         None => {
                             // Protocol proposal: use total accounts as quorum base
-                            let accounts: Map<Address, AccountData> =
-                                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                            let accounts: PMap<Address, AccountData> =
+                                PMap::load(&env, KEY_ACCOUNTS);
                             accounts.len()
                         }
                         Some(trust_id) => {
                             // Trust proposal: use trust member count
-                            let trusts: Map<Address, TrustData> =
-                                env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                            let trusts: PMap<Address, TrustData> =
+                                PMap::load(&env, KEY_TRUSTS);
                             let trust_data = trusts.get(trust_id.clone()).unwrap();
                             trust_data.member_count
                         }
@@ -3925,7 +3615,6 @@ impl KchngToken {
                     }
 
                     proposals.set(proposal_id, proposal);
-                    env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
                 }
             }
             _ => {
@@ -3937,8 +3626,8 @@ impl KchngToken {
     /// Implement an approved proposal
     /// Can only be called after implementation date has passed
     pub fn implement_proposal(env: Env, proposal_id: u64) {
-        let mut proposals: Map<u64, Proposal> =
-            env.storage().persistent().get(&KEY_PROPOSALS).unwrap();
+        let mut proposals: PMap<u64, Proposal> =
+            PMap::load(&env, KEY_PROPOSALS);
 
         let proposal = match proposals.get(proposal_id) {
             Some(p) => p,
@@ -3965,8 +3654,8 @@ impl KchngToken {
                         .as_ref()
                         .expect("Rate change requires a trust");
 
-                    let mut trusts: Map<Address, TrustData> =
-                        env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                    let mut trusts: PMap<Address, TrustData> =
+                        PMap::load(&env, KEY_TRUSTS);
 
                     let mut trust_data = match trusts.get(trust_id.clone()) {
                         Some(t) => t,
@@ -3975,7 +3664,6 @@ impl KchngToken {
 
                     trust_data.annual_rate_bps = new_rate;
                     trusts.set(trust_id.clone(), trust_data);
-                    env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                 }
             }
             ProposalType::Emergency => {
@@ -3986,8 +3674,8 @@ impl KchngToken {
                         .as_ref()
                         .expect("Emergency rate change requires a trust");
 
-                    let mut trusts: Map<Address, TrustData> =
-                        env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                    let mut trusts: PMap<Address, TrustData> =
+                        PMap::load(&env, KEY_TRUSTS);
 
                     let mut trust_data = match trusts.get(trust_id.clone()) {
                         Some(t) => t,
@@ -3996,7 +3684,6 @@ impl KchngToken {
 
                     trust_data.annual_rate_bps = new_rate;
                     trusts.set(trust_id.clone(), trust_data);
-                    env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                 }
             }
             ProposalType::TrustParameters => {
@@ -4008,8 +3695,8 @@ impl KchngToken {
                         .as_ref()
                         .expect("Trust parameter change requires a trust");
 
-                    let mut trusts: Map<Address, TrustData> =
-                        env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                    let mut trusts: PMap<Address, TrustData> =
+                        PMap::load(&env, KEY_TRUSTS);
 
                     let mut trust_data = match trusts.get(trust_id.clone()) {
                         Some(t) => t,
@@ -4018,7 +3705,6 @@ impl KchngToken {
 
                     trust_data.annual_rate_bps = new_rate;
                     trusts.set(trust_id.clone(), trust_data);
-                    env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                 }
             }
             ProposalType::ProtocolUpgrade => {
@@ -4033,11 +3719,7 @@ impl KchngToken {
                     .expect("RemoveVerifier requires target_address");
 
                 // Remove verifier with stake slashing
-                let mut verifiers: Map<Address, VerifierData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_VERIFIERS)
-                    .unwrap_or(Map::new(&env));
+                let mut verifiers: PMap<Address, VerifierData> = PMap::load(&env, KEY_VERIFIERS);
 
                 if let Some(verifier_data) = verifiers.get(target.clone()) {
                     // Slash 10% of stake
@@ -4048,16 +3730,14 @@ impl KchngToken {
                     let stake_to_return = verifier_data.stake.sub(&slash_amount);
 
                     // Return remaining stake
-                    let mut accounts: Map<Address, AccountData> =
-                        env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                    let mut accounts: PMap<Address, AccountData> =
+                        PMap::load(&env, KEY_ACCOUNTS);
                     if let Some(mut account) = accounts.get(target.clone()) {
                         account.balance = account.balance.add(&stake_to_return);
                         accounts.set(target.clone(), account);
-                        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
                     }
 
                     verifiers.remove(target.clone());
-                    env.storage().persistent().set(&KEY_VERIFIERS, &verifiers);
                 }
             }
             ProposalType::RemoveGovernor => {
@@ -4072,8 +3752,8 @@ impl KchngToken {
                     .as_ref()
                     .expect("RemoveGovernor requires trust_id");
 
-                let mut trusts: Map<Address, TrustData> =
-                    env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+                let mut trusts: PMap<Address, TrustData> =
+                    PMap::load(&env, KEY_TRUSTS);
 
                 if let Some(mut trust) = trusts.get(trust_id.clone())
                     && trust.governor == *target
@@ -4085,22 +3765,14 @@ impl KchngToken {
                         trust.successor = None; // Clear successor
 
                         // Update governor trusts mapping
-                        let mut governor_trusts: Map<Address, Address> = env
-                            .storage()
-                            .persistent()
-                            .get(&KEY_GOVERNOR_TRUSTS)
-                            .unwrap_or(Map::new(&env));
+                        let mut governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
                         governor_trusts.remove(target.clone());
                         governor_trusts.set(successor, trust_id.clone());
-                        env.storage()
-                            .persistent()
-                            .set(&KEY_GOVERNOR_TRUSTS, &governor_trusts);
                     } else {
                         // No successor - disable trust
                         trust.is_active = false;
                     }
                     trusts.set(trust_id.clone(), trust);
-                    env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                 }
             }
             ProposalType::RemoveOracle => {
@@ -4110,11 +3782,7 @@ impl KchngToken {
                     .expect("RemoveOracle requires target_address");
 
                 // Remove oracle with stake slashing
-                let mut oracles: Map<Address, OracleData> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_ORACLES)
-                    .unwrap_or(Map::new(&env));
+                let mut oracles: PMap<Address, OracleData> = PMap::load(&env, KEY_ORACLES);
 
                 if let Some(oracle_data) = oracles.get(target.clone()) {
                     // Slash 25% of stake
@@ -4125,16 +3793,14 @@ impl KchngToken {
                     let stake_to_return = oracle_data.stake.sub(&slash_amount);
 
                     // Return remaining stake
-                    let mut accounts: Map<Address, AccountData> =
-                        env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+                    let mut accounts: PMap<Address, AccountData> =
+                        PMap::load(&env, KEY_ACCOUNTS);
                     if let Some(mut account) = accounts.get(target.clone()) {
                         account.balance = account.balance.add(&stake_to_return);
                         accounts.set(target.clone(), account);
-                        env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
                     }
 
                     oracles.remove(target.clone());
-                    env.storage().persistent().set(&KEY_ORACLES, &oracles);
                 }
             }
             ProposalType::RoleProbation => {
@@ -4155,12 +3821,11 @@ impl KchngToken {
         let mut proposal = proposal;
         proposal.status = ProposalStatus::Implemented;
         proposals.set(proposal_id, proposal);
-        env.storage().persistent().set(&KEY_PROPOSALS, &proposals);
     }
 
     /// Get proposal details
     pub fn get_proposal(env: Env, proposal_id: u64) -> Proposal {
-        let proposals: Map<u64, Proposal> = env.storage().persistent().get(&KEY_PROPOSALS).unwrap();
+        let proposals: PMap<u64, Proposal> = PMap::load(&env, KEY_PROPOSALS);
 
         match proposals.get(proposal_id) {
             Some(p) => p,
@@ -4170,11 +3835,7 @@ impl KchngToken {
 
     /// Get all proposals
     pub fn get_all_proposals(env: Env) -> Vec<u64> {
-        let proposals: Map<u64, Proposal> = env
-            .storage()
-            .persistent()
-            .get(&KEY_PROPOSALS)
-            .unwrap_or(Map::new(&env));
+        let proposals: PMap<u64, Proposal> = PMap::load(&env, KEY_PROPOSALS);
 
         let mut keys = Vec::new(&env);
         for (k, _) in proposals.iter() {
@@ -4205,11 +3866,7 @@ impl KchngToken {
         address: &Address,
         role: &RoleType,
     ) -> ReputationData {
-        let reputations: Map<Address, Map<u32, ReputationData>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_REPUTATIONS)
-            .unwrap_or(Map::new(env));
+        let reputations: PMap<Address, Map<u32, ReputationData>> = PMap::load(&env, KEY_REPUTATIONS);
 
         match reputations.get(address.clone()) {
             Some(role_map) => {
@@ -4353,23 +4010,14 @@ impl KchngToken {
         match role {
             RoleType::Governor => {
                 // Auto-disable trust when governor reputation < 100
-                let governor_trusts: Map<Address, Address> = env
-                    .storage()
-                    .persistent()
-                    .get(&KEY_GOVERNOR_TRUSTS)
-                    .unwrap_or(Map::new(env));
+                let governor_trusts: PMap<Address, Address> = PMap::load(&env, KEY_GOVERNOR_TRUSTS);
 
                 if let Some(trust_id) = governor_trusts.get(address.clone()) {
-                    let mut trusts: Map<Address, TrustData> = env
-                        .storage()
-                        .persistent()
-                        .get(&KEY_TRUSTS)
-                        .unwrap_or(Map::new(env));
+                    let mut trusts: PMap<Address, TrustData> = PMap::load(&env, KEY_TRUSTS);
 
                     if let Some(mut trust) = trusts.get(trust_id.clone()) {
                         trust.is_active = false;
                         trusts.set(trust_id, trust);
-                        env.storage().persistent().set(&KEY_TRUSTS, &trusts);
                     }
                 }
                 true
@@ -4447,11 +4095,7 @@ impl KchngToken {
 
     /// Save reputation data to storage
     fn save_reputation_data(env: &Env, address: &Address, data: &ReputationData) {
-        let mut reputations: Map<Address, Map<u32, ReputationData>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_REPUTATIONS)
-            .unwrap_or(Map::new(env));
+        let mut reputations: PMap<Address, Map<u32, ReputationData>> = PMap::load(&env, KEY_REPUTATIONS);
 
         let role_key = Self::role_type_to_key(&data.role_type);
 
@@ -4459,21 +4103,17 @@ impl KchngToken {
         role_map.set(role_key, data.clone());
         reputations.set(address.clone(), role_map);
 
-        env.storage()
-            .persistent()
-            .set(&KEY_REPUTATIONS, &reputations);
     }
 
     /// Return proposal stake to proposer
     fn return_proposal_stake(env: &Env, proposer: &Address, stake: u64) {
-        let mut accounts: Map<Address, AccountData> =
-            env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let mut accounts: PMap<Address, AccountData> =
+            PMap::load(&env, KEY_ACCOUNTS);
 
         if let Some(mut account) = accounts.get(proposer.clone()) {
             account.balance = account.balance.add(&U256::from_u128(env, stake as u128));
             account.last_activity = env.ledger().timestamp();
             accounts.set(proposer.clone(), account);
-            env.storage().persistent().set(&KEY_ACCOUNTS, &accounts);
         }
     }
 
@@ -4514,11 +4154,7 @@ impl KchngToken {
 
     /// Get all reputation scores for an address
     pub fn get_all_reputations(env: Env, address: Address) -> Map<u32, u32> {
-        let reputations: Map<Address, Map<u32, ReputationData>> = env
-            .storage()
-            .persistent()
-            .get(&KEY_REPUTATIONS)
-            .unwrap_or(Map::new(&env));
+        let reputations: PMap<Address, Map<u32, ReputationData>> = PMap::load(&env, KEY_REPUTATIONS);
 
         let mut result = Map::new(&env);
 
@@ -4570,6 +4206,45 @@ impl KchngToken {
     /// * If caller is not the admin
     /// * If migration was already completed
     /// * If source protocol version doesn't match expected
+    /// v7 (2026-12-09): v6 collections still stored as one `Map` each, to move
+    /// into per-entry storage with `migrate_batch`.
+    pub fn migration_pending(env: Env) -> bool {
+        legacy_pending(&env, &LEGACY_KEYS)
+    }
+
+    /// v7 upgrade, step 2 (admin only, after uploading the v7 WASM over v6):
+    /// move up to `n` records of the next v6 collection into per-entry storage.
+    /// Call until it returns 0. Idempotent. `n` = 10 fits a mainnet transaction (footprint limit 100 entries).
+    pub fn migrate_batch(env: Env, admin: Address, n: u32) -> u32 {
+        admin.require_auth();
+        let stored: Address = env.storage().instance().get(&KEY_ADMIN).unwrap();
+        if stored != admin {
+            panic!("Only admin can migrate");
+        }
+        // One v6 collection per call keeps the transaction footprint small.
+        let Some(at) = LEGACY_KEYS.iter().position(|k| env.storage().persistent().has(k)) else { return 0 };
+        let p = LEGACY_KEYS[at];
+        let left = match p {
+            KEY_ACCOUNTS => migrate_legacy::<Address, AccountData>(&env, p, n),
+            KEY_TRUSTS => migrate_legacy::<Address, TrustData>(&env, p, n),
+            KEY_VERIFIERS => migrate_legacy::<Address, VerifierData>(&env, p, n),
+            KEY_WORK_CLAIMS => migrate_legacy::<u64, WorkClaim>(&env, p, n),
+            KEY_GRACE_PERIODS => migrate_legacy::<Address, GracePeriod>(&env, p, n),
+            KEY_PROPOSALS => migrate_legacy::<u64, Proposal>(&env, p, n),
+            KEY_ORACLES => migrate_legacy::<Address, OracleData>(&env, p, n),
+            KEY_VERIFIER_ASSIGNMENTS => migrate_legacy::<u64, Vec<Address>>(&env, p, n),
+            KEY_GOVERNOR_TRUSTS => migrate_legacy::<Address, Address>(&env, p, n),
+            KEY_LAST_GRACE_TIMES => migrate_legacy::<Address, u64>(&env, p, n),
+            KEY_REPUTATIONS => migrate_legacy::<Address, Map<u32, ReputationData>>(&env, p, n),
+            KEY_TRUST_FUNDS => migrate_legacy::<Address, VerifierFundData>(&env, p, n),
+            KEY_VERIFIER_ELECTIONS => migrate_legacy::<u64, VerifierElection>(&env, p, n),
+            KEY_CANDIDATE_ELECTIONS => migrate_legacy::<Address, u64>(&env, p, n),
+            _ => migrate_legacy::<(Address, u64), bool>(&env, p, n),
+        };
+        // Records left in this collection, plus one for each other collection still waiting.
+        left + LEGACY_KEYS[at + 1..].iter().filter(|k| env.storage().persistent().has(*k)).count() as u32
+    }
+
     pub fn migrate_data(
         env: Env,
         admin: Address,
@@ -4626,9 +4301,9 @@ impl KchngToken {
         let mut errors = Vec::new(&env);
 
         // Count accounts
-        let accounts_validated = if env.storage().persistent().has(&KEY_ACCOUNTS) {
-            let accounts: Map<Address, AccountData> =
-                env.storage().persistent().get(&KEY_ACCOUNTS).unwrap();
+        let accounts_validated = if pmap_exists(&env, KEY_ACCOUNTS) {
+            let accounts: PMap<Address, AccountData> =
+                PMap::load(&env, KEY_ACCOUNTS);
             accounts.len() as u32
         } else {
             errors.push_back(String::from_str(&env, "No accounts found"));
@@ -4636,63 +4311,63 @@ impl KchngToken {
         };
 
         // Count trusts
-        let trusts_validated = if env.storage().persistent().has(&KEY_TRUSTS) {
-            let trusts: Map<Address, TrustData> =
-                env.storage().persistent().get(&KEY_TRUSTS).unwrap();
+        let trusts_validated = if pmap_exists(&env, KEY_TRUSTS) {
+            let trusts: PMap<Address, TrustData> =
+                PMap::load(&env, KEY_TRUSTS);
             trusts.len() as u32
         } else {
             0 // Trusts can be empty
         };
 
         // Count verifiers
-        let verifiers_validated = if env.storage().persistent().has(&KEY_VERIFIERS) {
-            let verifiers: Map<Address, VerifierData> =
-                env.storage().persistent().get(&KEY_VERIFIERS).unwrap();
+        let verifiers_validated = if pmap_exists(&env, KEY_VERIFIERS) {
+            let verifiers: PMap<Address, VerifierData> =
+                PMap::load(&env, KEY_VERIFIERS);
             verifiers.len() as u32
         } else {
             0
         };
 
         // Count oracles
-        let oracles_validated = if env.storage().persistent().has(&KEY_ORACLES) {
-            let oracles: Map<Address, OracleData> =
-                env.storage().persistent().get(&KEY_ORACLES).unwrap();
+        let oracles_validated = if pmap_exists(&env, KEY_ORACLES) {
+            let oracles: PMap<Address, OracleData> =
+                PMap::load(&env, KEY_ORACLES);
             oracles.len() as u32
         } else {
             0
         };
 
         // Count work claims
-        let work_claims_validated = if env.storage().persistent().has(&KEY_WORK_CLAIMS) {
-            let claims: Map<u64, WorkClaim> =
-                env.storage().persistent().get(&KEY_WORK_CLAIMS).unwrap();
+        let work_claims_validated = if pmap_exists(&env, KEY_WORK_CLAIMS) {
+            let claims: PMap<u64, WorkClaim> =
+                PMap::load(&env, KEY_WORK_CLAIMS);
             claims.len() as u32
         } else {
             0
         };
 
         // Count proposals
-        let proposals_validated = if env.storage().persistent().has(&KEY_PROPOSALS) {
-            let proposals: Map<u64, Proposal> =
-                env.storage().persistent().get(&KEY_PROPOSALS).unwrap();
+        let proposals_validated = if pmap_exists(&env, KEY_PROPOSALS) {
+            let proposals: PMap<u64, Proposal> =
+                PMap::load(&env, KEY_PROPOSALS);
             proposals.len() as u32
         } else {
             0
         };
 
         // Count grace periods
-        let grace_periods_validated = if env.storage().persistent().has(&KEY_GRACE_PERIODS) {
-            let grace: Map<Address, GracePeriod> =
-                env.storage().persistent().get(&KEY_GRACE_PERIODS).unwrap();
+        let grace_periods_validated = if pmap_exists(&env, KEY_GRACE_PERIODS) {
+            let grace: PMap<Address, GracePeriod> =
+                PMap::load(&env, KEY_GRACE_PERIODS);
             grace.len() as u32
         } else {
             0
         };
 
         // Count reputations
-        let reputations_validated = if env.storage().persistent().has(&KEY_REPUTATIONS) {
-            let reps: Map<Address, Map<u32, ReputationData>> =
-                env.storage().persistent().get(&KEY_REPUTATIONS).unwrap();
+        let reputations_validated = if pmap_exists(&env, KEY_REPUTATIONS) {
+            let reps: PMap<Address, Map<u32, ReputationData>> =
+                PMap::load(&env, KEY_REPUTATIONS);
             reps.len() as u32
         } else {
             0
@@ -4741,3 +4416,5 @@ impl KchngToken {
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_v7;
